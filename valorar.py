@@ -22,7 +22,7 @@ import re
 import sqlite3
 import time
 
-ENTRADA = "lichess_db_standard_rated_2026-11_evaluadas.1.pgn"
+ENTRADA = "lichess_db_standard_rated_2026-11_evaluadas.pgn"
 BASE_DATOS = "valoraciones.db"
 VALOR_MATE = 100.0          # valor numérico para un mate anunciado (#n)
 LOTE = 200                  # partidas que recibe cada proceso de una vez
@@ -207,13 +207,26 @@ def crear_base(ruta):
         PRAGMA synchronous = OFF;       -- mucho más rápido al escribir
         PRAGMA cache_size = -1000000;   -- hasta 1 GB de caché
         CREATE TABLE IF NOT EXISTS jugadores (
-            id INTEGER PRIMARY KEY, nombre TEXT NOT NULL UNIQUE);
+            id INTEGER PRIMARY KEY,
+            usuario TEXT NOT NULL UNIQUE,   -- para reconocer al jugador
+            nombre TEXT);                   -- usuario,elo1,elo2,...
         CREATE TABLE IF NOT EXISTS tableros (
             id INTEGER PRIMARY KEY, casillas TEXT NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS valores (
             jugador INTEGER NOT NULL, tablero INTEGER NOT NULL, valor REAL NOT NULL,
             PRIMARY KEY (jugador, tablero)) WITHOUT ROWID;
     """)
+    # Convierte una base creada con la versión anterior (sin elos)
+    if "usuario" not in [c[1] for c in db.execute("PRAGMA table_info(jugadores)")]:
+        db.executescript("""
+            BEGIN;
+            ALTER TABLE jugadores RENAME TO jugadores_antigua;
+            CREATE TABLE jugadores (
+                id INTEGER PRIMARY KEY, usuario TEXT NOT NULL UNIQUE, nombre TEXT);
+            INSERT INTO jugadores SELECT id, nombre, nombre FROM jugadores_antigua;
+            DROP TABLE jugadores_antigua;
+            COMMIT;
+        """)
     # La primera columna es siempre el tablero inicial
     db.execute("INSERT OR IGNORE INTO tableros (casillas) VALUES (?)",
                ("".join(INICIAL),))
@@ -238,9 +251,12 @@ def buscar_id(db, cache, tabla, campo, texto):
 
 def guardar_lote(db, resultados, cache_j, cache_t):
     valores = []
-    for blancas, negras, posiciones, _ in resultados:
-        jb = buscar_id(db, cache_j, "jugadores", "nombre", blancas)
-        jn = buscar_id(db, cache_j, "jugadores", "nombre", negras)
+    elos = collections.defaultdict(str)     # elos nuevos de cada jugador
+    for (blancas, elo_b), (negras, elo_n), posiciones, _ in resultados:
+        jb = buscar_id(db, cache_j, "jugadores", "usuario", blancas)
+        jn = buscar_id(db, cache_j, "jugadores", "usuario", negras)
+        elos[jb] += "," + elo_b
+        elos[jn] += "," + elo_n
         for casillas, v in posiciones:
             columna = buscar_id(db, cache_t, "tableros", "casillas", casillas)
             if v is not None:
@@ -248,12 +264,16 @@ def guardar_lote(db, resultados, cache_j, cache_t):
                 valores.append((jn, columna, 0.0 - v))
     # Si la casilla ya tenía número, se sustituye
     db.executemany("INSERT OR REPLACE INTO valores VALUES (?, ?, ?)", valores)
+    db.executemany(
+        "UPDATE jugadores SET nombre = COALESCE(nombre, usuario) || ? WHERE id = ?",
+        ((texto, i) for i, texto in elos.items()))
     db.commit()
 
 
 def leer_partidas(ruta):
     """Genera (blancas, negras, jugadas, bytes_leidos) partida a partida."""
     blancas = negras = None
+    elo_b = elo_n = "?"
     jugadas = []
     leido = 0
     with open(ruta, "rb") as f:
@@ -261,17 +281,22 @@ def leer_partidas(ruta):
             leido += len(linea)
             if linea.startswith(b"[Event "):
                 if blancas and negras and jugadas:
-                    yield blancas, negras, " ".join(jugadas), leido
+                    yield (blancas, elo_b), (negras, elo_n), " ".join(jugadas), leido
                 blancas = negras = None
+                elo_b = elo_n = "?"
                 jugadas = []
             elif linea.startswith(b'[White "'):
                 blancas = linea.decode("utf-8", "replace").split('"')[1]
             elif linea.startswith(b'[Black "'):
                 negras = linea.decode("utf-8", "replace").split('"')[1]
+            elif linea.startswith(b'[WhiteElo "'):
+                elo_b = linea.decode("utf-8", "replace").split('"')[1]
+            elif linea.startswith(b'[BlackElo "'):
+                elo_n = linea.decode("utf-8", "replace").split('"')[1]
             elif not linea.startswith(b"[") and linea.strip():
                 jugadas.append(linea.decode("utf-8", "replace").strip())
     if blancas and negras and jugadas:
-        yield blancas, negras, " ".join(jugadas), leido
+        yield (blancas, elo_b), (negras, elo_n), " ".join(jugadas), leido
 
 
 def exportar_csv(db, n, ruta="muestra.csv"):
